@@ -854,6 +854,137 @@ static void handle(const char *line)
     }
 }
 
+// ---- Buckme's limit, before the save is read ------------------------------------------------------
+// The game holds each cash account to a limit; 006854cf (Buckme, where the pay goes) has $15,000.
+// Newer helpers (drug-inv.asi 0.35 and up) raise it to $25,000,000 when they pay in, note the
+// account in scripts\.data\drug_bank_caps.txt and raise it again at every start, but only about
+// half a minute after the save was read. By then the game has cut the account back to $15,000 and
+// the rest is gone. So the same raise is made here as soon as the game has its item list. It is
+// made only when the helper has noted the account: with an older helper nothing changes.
+//
+// The item list (at +0xABB75A0, a pointer): +0x58 the entries, 0x68 bytes each and sorted by their
+// u32 hash at +0, the item at +8; +0x60 u16 how many. The item: +0x08 u32 hash, +0x40 its limits
+// (16 bytes each: i64 limit, u32 account), +0x48 u16 how many. Read as the game's lookup at
+// +0xB1ED80 reads it; the limit is changed only while that lookup's code is the one in SIG_LOOKUP.
+#define CAPS_STAMP 0x6AF783D4u     // build 1.0.2.1
+#define CAPS_SIZE 184995840u
+#define CAPS_ACCOUNT 0x006854CFu
+#define CAPS_LIMIT 25000000ll
+#define RVA_LOOKUP 0xB1EDACull
+#define RVA_ITEMS 0xABB75A0ull
+static const uint8_t SIG_LOOKUP[] = {
+    0x0F, 0xB7, 0x4F, 0x60, 0x48, 0x85, 0xC9, 0x74, 0x43, 0x48, 0x8B, 0x57, 0x58, 0x49, 0x89, 0xC9,
+    0x49, 0x89, 0xC8, 0x48, 0x89, 0xD0, 0x49, 0xD1, 0xE8, 0x4D, 0x6B, 0xD0, 0x68, 0x42, 0x39, 0x34,
+    0x10, 0x73, 0x0B, 0x49, 0xF7, 0xD0, 0x4A, 0x8D, 0x44, 0x10, 0x68, 0x4D, 0x01, 0xC8, 0x4D, 0x89,
+    0xC1, 0x4D, 0x85, 0xC0, 0x7F, 0xE0, 0x48, 0x6B, 0xC9, 0x68, 0x48, 0x01, 0xCA, 0x48, 0x39, 0xD0,
+    0x74, 0x0A, 0x39, 0x30, 0x75, 0x06, 0x48, 0x83, 0xC0, 0x08, 0xEB, 0x02, 0x31, 0xC0,
+};
+
+// Whether the helper has noted Buckme's account as raised.
+static int caps_noted(void)
+{
+    wchar_t path[MAX_PATH];
+    char text[400];
+    _snwprintf(path, MAX_PATH, L"%lsscripts\\.data\\drug_bank_caps.txt", g_dir);
+    FILE *f = _wfopen(path, L"rb");
+    if (!f)
+        return 0;
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    text[n] = 0;
+    fclose(f);
+    return strstr(text, "006854cf") != NULL;
+}
+
+static uintptr_t caps_game(void)
+{
+    MEMORY_BASIC_INFORMATION mi;
+    uintptr_t at = 0x10000;
+    while (at < 0x7FFFFFFF0000ull && VirtualQuery((LPCVOID)at, &mi, sizeof mi) == sizeof mi) {
+        uintptr_t base = (uintptr_t)mi.BaseAddress;
+        at = base + mi.RegionSize;
+        uint8_t h[0x400], code[sizeof SIG_LOOKUP];
+        uint32_t pe, stamp, size;
+        if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !peek(base, h, sizeof h) ||
+            h[0] != 'M' || h[1] != 'Z')
+            continue;
+        memcpy(&pe, h + 0x3C, 4);
+        if (pe > sizeof h - 84 || memcmp(h + pe, "PE\0\0", 4) != 0)
+            continue;
+        memcpy(&stamp, h + pe + 8, 4);
+        memcpy(&size, h + pe + 24 + 56, 4);
+        if (stamp == CAPS_STAMP && size == CAPS_SIZE && peek(base + RVA_LOOKUP, code, sizeof code) &&
+            memcmp(code, SIG_LOOKUP, sizeof code) == 0)
+            return base;
+    }
+    return 0;
+}
+
+// Where the limit of Buckme's account is kept, or 0 while the game has no item list yet.
+static uintptr_t caps_entry(uintptr_t game)
+{
+    uint64_t list = 0, entries = 0, limits = 0;
+    uint16_t n = 0, m = 0;
+    if (!peek(game + RVA_ITEMS, &list, 8) || list < 0x10000 || !peek(list + 0x58, &entries, 8) || entries < 0x10000 ||
+        !peek(list + 0x60, &n, 2))
+        return 0;
+    size_t lo = 0, hi = n;
+    uint32_t hash = 0;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (!peek(entries + mid * 0x68, &hash, 4))
+            return 0;
+        if (hash < CASH)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    uintptr_t item = entries + lo * 0x68 + 8;
+    if (lo >= n || !peek(item - 8, &hash, 4) || hash != CASH || !peek(item + 8, &hash, 4) || hash != CASH ||
+        !peek(item + 0x40, &limits, 8) || limits < 0x10000 || !peek(item + 0x48, &m, 2) || m > 256)
+        return 0;
+    for (size_t i = 0; i < m; i++)
+        if (peek(limits + i * 16 + 8, &hash, 4) && hash == CAPS_ACCOUNT)
+            return limits + i * 16;
+    return 0;
+}
+
+// 1: the limit is up (raised now, or it was already). 0: not yet.
+static int caps_raise(uintptr_t game, int64_t *was)
+{
+    uintptr_t at = caps_entry(game);
+    int64_t limit = 0, up = CAPS_LIMIT;
+    if (!at || !peek(at, &limit, 8) || limit <= 0)
+        return 0;
+    *was = limit;
+    return limit >= up || poke(at, &up, 8);
+}
+
+static DWORD WINAPI caps_watch(LPVOID unused)
+{
+    (void)unused;
+    uintptr_t game = 0;
+    while (!caps_noted())
+        Sleep(2000);
+    for (int i = 0; i < 3000 && !(game = caps_game()); i++)
+        Sleep(200);
+    if (!game) {
+        say("limit: the game (build 1.0.2.1) was not found: Buckme's limit is left to the helper");
+        return 0;
+    }
+    // Every 5 ms until the first raise: the save is read soon after the item list. Then now and
+    // then, in case the game reads its item list again.
+    for (int told = 0;;) {
+        int64_t was = 0;
+        int up = caps_raise(game, &was);
+        if (up && was < CAPS_LIMIT && told < 20) {
+            told++;
+            say("limit: Buckme's (006854cf) raised from $%lld to $%lld; vise.log had %lld bytes", (long long)was,
+                (long long)CAPS_LIMIT, (long long)log_size());
+        }
+        Sleep(up ? 100 : 5);
+    }
+}
+
 static DWORD WINAPI watch(LPVOID unused)
 {
     (void)unused;
@@ -952,5 +1083,6 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID reserved)
     say("loaded (Buckme version 8: real payments, the ledger): block at 0x%llx", (unsigned long long)(uintptr_t)B);
     marker_read();
     CreateThread(NULL, 0, watch, NULL, 0, NULL);
+    CreateThread(NULL, 0, caps_watch, NULL, 0, NULL);
     return TRUE;
 }
