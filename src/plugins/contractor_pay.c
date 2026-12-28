@@ -439,7 +439,7 @@ static uint8_t *helper_image(void)
 // Looks for the helper's call of the game's add and sends it through hook(). Tried until it settles.
 static void native_setup(void)
 {
-    static int settled = 0, tries = 0;
+    static int settled = 0, tries = 0, waited = 0;
     static ULONGLONG next = 0;
     if (settled || GetTickCount64() < next)
         return;
@@ -489,8 +489,10 @@ static void native_setup(void)
     uint64_t game = 0;
     memcpy(&game, holds, 8);
     if (game < 0x10000) {
-        if (++tries > 300)
-            settled = 1, say("the helper never found the game: no real payments");
+        // The helper looks for the game only once a save is played, and the menu may stay open for
+        // as long as the player likes: no deadline here.
+        if (++waited == 300)
+            say("the helper has not found the game yet (no save played so far?): still waiting");
         return;
     }
     uint8_t *fn = (uint8_t *)(uintptr_t)game + rva;
